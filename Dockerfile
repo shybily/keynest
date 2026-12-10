@@ -1,7 +1,7 @@
 FROM golang:1.27-alpine AS builder
 
 ARG GOPROXY=https://proxy.golang.org,direct
-ARG VERSION=0.4.0
+ARG VERSION=0.5.0
 ENV GOPROXY=${GOPROXY}
 
 WORKDIR /src

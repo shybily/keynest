@@ -12,7 +12,7 @@ import (
 	"github.com/shybily/keynest/internal/store"
 )
 
-var version = "0.4.0"
+var version = "0.5.0"
 
 func main() {
 	cfg, err := bootstrap.Parse(os.Args[1:], os.Getenv)

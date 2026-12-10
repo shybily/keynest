@@ -4,7 +4,7 @@ Keynest（枢钥）是一个面向自建服务的配置管理中心，使用 Go�
 
 ## 开发运行
 
-当前版本：`v0.4.0`。
+当前版本：`v0.5.0`。
 
 需要 Go 1.27 或更新版本。`-d/--db`（或 `KEYNEST_DB`）为必填项，三种启动方式任选其一：
 
@@ -60,7 +60,7 @@ go run .\cmd\keynest -d .\data\keynest.db
 构建单二进制：
 
 ```powershell
-go build -ldflags="-X main.version=0.4.0 -X github.com/shybily/keynest/web.Version=0.4.0" -o .\bin\keynest.exe .\cmd\keynest
+go build -ldflags="-X main.version=0.5.0 -X github.com/shybily/keynest/web.Version=0.5.0" -o .\bin\keynest.exe .\cmd\keynest
 ```
 
 构建机需要 Go 和依赖下载能力；运行机器只需部署二进制、提供 `-d` 指向的数据目录与三个密钥。
@@ -125,7 +125,7 @@ docker compose up -d keynest
 单独构建本地镜像：
 
 ```powershell
-docker build --build-arg VERSION=0.4.0 -t keynest:latest .
+docker build --build-arg VERSION=0.5.0 -t keynest:latest .
 ```
 
 管理页面仅映射到宿主机 `127.0.0.1:8080`，本机访问 `http://127.0.0.1:8080/`；若该端口已占用，可修改端口映射左侧的宿主机端口。远程管理请使用 SSH 本地端口转发。其他加入同一个 Compose 网络的服务可通过 `http://keynest:8080` 访问 Keynest。不要直接将管理端口公开到公网；对外提供服务时应配置 TLS 反向代理。备份 Compose 卷中的 SQLite 数据库，并单独安全备份 `.env` 中的 `KEYNEST_ENCRYPTION_KEY`。Keynest 不会自动重启其他服务。
