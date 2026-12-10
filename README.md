@@ -23,7 +23,7 @@ go run .\cmd\keynest
 go run .\cmd\keynest -d .\data\keynest.db
 ```
 
-优先级为「命令行参数 > 环境变量 > 默认值」，短名与长名等价：`-a/--addr`、`-d/--db`、`-p/--admin-password`、`-s/--auth-secret`、`-k/--encryption-key`、`-t/--trusted-proxies`、`-u/--public-url`。完整参数与分组说明用 `keynest -h` 查看。
+优先级为「命令行参数 > 环境变量 > 默认值」，短名与长名等价；完整清单见[环境变量与参数](#环境变量与参数)，分组说明用 `keynest -h` 查看。
 
 配置中心默认监听 `:8080`，可用 `-a` 或 `KEYNEST_ADDR` 修改。生产环境请通过 TLS 反向代理访问，并持久化、备份 SQLite 文件。
 
@@ -36,6 +36,27 @@ go run .\cmd\keynest -d .\data\keynest.db
 
 **语言**：命令行输出跟随当前 shell 的 locale（`LC_ALL` > `LC_MESSAGES` > `LANG` > `LANGUAGE`），不提供应用级语言开关。默认英文；locale 为 `zh_*` 时输出中文，`C`/`POSIX` 视为未指定语言并回落英文。
 
+### 环境变量与参数
+
+所有启动配置都有同名参数，短名与长名等价；`keynest -h` 会按分组打印当前语言下的完整说明。
+
+| 参数 | 短名 | 环境变量 | 默认值 | 说明 |
+|---|---|---|---|---|
+| `--addr` | `-a` | `KEYNEST_ADDR` | `:8080` | 监听地址 |
+| `--db` | `-d` | `KEYNEST_DB` | **必填** | SQLite 数据库路径 |
+| `--admin-password` | `-p` | `KEYNEST_ADMIN_PASSWORD` | 首次启动生成 | 管理员登录密码 |
+| `--auth-secret` | `-s` | `KEYNEST_AUTH_SECRET` | 首次启动生成 | 会话签名密钥，≥32 字节 |
+| `--encryption-key` | `-k` | `KEYNEST_ENCRYPTION_KEY` | 首次启动生成 | 配置加密密钥，≥32 字节 |
+| `--trusted-proxies` | `-t` | `KEYNEST_TRUSTED_PROXIES` | 空 | 信任的反向代理 IP/CIDR，逗号分隔 |
+| `--public-url` | `-u` | `KEYNEST_PUBLIC_URL` | 空 | 本实例的规范 HTTPS 地址 |
+| `--cloudflare-enabled` | — | `KEYNEST_CLOUDFLARE_ENABLED` | `false` | 发布后刷新 CDN 缓存 |
+| `--cloudflare-api-token` | — | `KEYNEST_CLOUDFLARE_API_TOKEN` | 空 | Zone 级 API Token |
+| `--cloudflare-zone-id` | — | `KEYNEST_CLOUDFLARE_ZONE_ID` | 空 | 目标 Zone ID |
+| `--rotate-auth-secret` | — | — | `false` | 为已有数据库接受新的签名密钥 |
+| `--help` | `-h` | — | — | 打印帮助并退出 |
+
+短名只给高频项；`--cloudflare-*` 与 `--rotate-auth-secret` 语义敏感或含密钥，不提供短名。参数值会出现在进程列表与 shell 历史中，生产部署优先使用环境变量或 `.env`。
+
 构建单二进制：
 
 ```powershell
@@ -44,7 +65,7 @@ go build -ldflags="-X main.version=0.4.0 -X github.com/shybily/keynest/web.Versi
 
 构建机需要 Go 和依赖下载能力；运行机器只需部署二进制、提供 `-d` 指向的数据目录与三个密钥。
 
-详细安装、配置导入、服务凭证、传输加密及 Go SDK 使用流程见[使用说明](./docs/使用说明.md)。
+下文覆盖 Docker 部署、配置导入与管理、服务凭证、Cloudflare 刷新与 Go SDK 的完整用法。
 
 ### Docker 部署
 
@@ -81,6 +102,8 @@ KEYNEST_ENCRYPTION_KEY=replace-with-a-different-32-byte-random-key
 # KEYNEST_CLOUDFLARE_ZONE_ID=your-cloudflare-zone-id
 # KEYNEST_PUBLIC_URL=https://config.example.com
 ```
+
+镜像已内置 `KEYNEST_DB=/var/lib/keynest/keynest.db`，无需额外传 `-d`。容器首次启动若未提供三项密钥，Keynest 会生成并打印到 `docker compose logs keynest`；请立即把这些值写入 `.env` 并重启固定下来，否则重建容器会生成新密钥，导致已保存配置无法解密。数据卷已有内容时必须显式提供原密钥，启动前会校验，不匹配直接拒绝启动。
 
 本地构建并启动：
 
@@ -133,7 +156,7 @@ docker build --build-arg VERSION=0.4.0 -t keynest:latest .
 
 ### Cloudflare CDN 刷新
 
-Cloudflare 缓存刷新默认关闭。需要时在部署环境中设置以下变量并重启 Keynest（也可用同名参数 `--cloudflare-enabled`、`--cloudflare-api-token`、`--cloudflare-zone-id`、`-u/--public-url` 传入，参数优先）：
+Cloudflare 缓存刷新默认关闭。需要时在部署环境中设置以下变量并重启 Keynest（也可用上表中的同名参数传入，参数优先）：
 
 - `KEYNEST_CLOUDFLARE_ENABLED=true`：启用发布后的 CDN 刷新；未设置或为 `false` 时关闭。
 - `KEYNEST_CLOUDFLARE_API_TOKEN`：Cloudflare API Token。
@@ -215,7 +238,7 @@ _ = settings
 }
 ```
 
-SDK 构造时需提供本地私钥 PEM；`Fetch` 解密后返回结构化文档；`Get` 将配置值解码到业务结构体；`Watch` 周期拉取版本变化并调用业务回调。抓取或回调失败时 `Watch` 只记录告警并在下个周期重试，不会因单次错误退出；只有传入的 context 取消才会结束。需要「首次拉取失败就拒绝启动」的业务请先调用一次 `Get`，再用 `Watch` 接管后续更新。可选的本地加密缓存支持配置中心短暂不可用时继续使用上次成功获取的配置，详见[使用说明](./docs/使用说明.md)。
+SDK 构造时需提供本地私钥 PEM；`Fetch` 解密后返回结构化文档；`Get` 将配置值解码到业务结构体；`Watch` 周期拉取版本变化并调用业务回调。抓取或回调失败时 `Watch` 只记录告警并在下个周期重试，不会因单次错误退出；只有传入的 context 取消才会结束。需要「首次拉取失败就拒绝启动」的业务请先调用一次 `Get`，再用 `Watch` 接管后续更新。可选的本地加密缓存通过 `sdk.Options.CacheDir` 开启，配置中心短暂不可用时继续使用上次成功获取的配置。
 
 SDK 默认使用专用 HTTP 长连接池（`MaxIdleConns=100`、`MaxIdleConnsPerHost=32`、`IdleConnTimeout=90s`，并开启 HTTP/2 与 TCP keepalive），响应体读完后再关闭，以复用连接并减少重复握手。传入自定义 `*http.Client` 时会保留其 `Jar`、重定向策略、超时和 Transport；仅在未指定 Transport 时补充长连接池。
 
@@ -250,12 +273,13 @@ client, err := sdk.NewWithOptions(baseURL, token, privateKeyPEM, nil, sdk.Option
 - 发布配置不会直接修改正在运行进程的环境变量，也不会重启容器。
 - `.env` / YAML 只渲染 Schema 中声明且映射的字段。
 - 环境矩阵的“允许差异”只保存在当前浏览器，不跨设备或团队共享。
-- 配置值加密使用单一部署密钥；密钥轮换需要后续提供迁移工具。
+- 配置值加密使用单一部署密钥，暂不支持轮换；会话签名密钥可用 `--rotate-auth-secret` 轮换（会使所有登录会话失效）。
 - 配置中心不管理证书、Caddy/nginx 等配置，也不执行远程部署命令。
 
 ## 验证
 
 ```powershell
+go vet ./...
 go test ./...
 node --check web/static/app.js
 go build .\cmd\keynest
