@@ -1,0 +1,12 @@
+/bin/
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.env
+*.pem
+/docs
+.workbuddy
+.workbuddy-ai
+.qoder
+design/
