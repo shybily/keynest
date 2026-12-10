@@ -5,6 +5,7 @@ ARG VERSION=0.4.0
 ENV GOPROXY=${GOPROXY}
 
 WORKDIR /src
+ENV GOPROXY=https://goproxy.cn,direct
 
 COPY go.mod go.sum ./
 RUN go mod download

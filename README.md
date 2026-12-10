@@ -6,18 +6,35 @@ Keynest（枢钥）是一个面向自建服务的配置管理中心，使用 Go�
 
 当前版本：`v0.4.0`。
 
-需要 Go 1.27 或更新版本。首次启动前设置三个引导变量：
+需要 Go 1.27 或更新版本。`-d/--db`（或 `KEYNEST_DB`）为必填项，三种启动方式任选其一：
 
 ```powershell
+# 1. 全部通过参数传入
+go run .\cmd\keynest -d .\data\keynest.db -p "管理员密码" -s "至少32字节的随机值" -k "独立的至少32字节随机值"
+
+# 2. 全部通过环境变量传入
+$env:KEYNEST_DB = ".\data\keynest.db"
 $env:KEYNEST_ADMIN_PASSWORD = "替换为管理员密码"
 $env:KEYNEST_AUTH_SECRET = "替换为至少 32 字节的随机值"
 $env:KEYNEST_ENCRYPTION_KEY = "替换为至少 32 字节的独立随机值"
 go run .\cmd\keynest
+
+# 3. 仅指定数据库路径，首次启动自动生成密钥并打印到控制台
+go run .\cmd\keynest -d .\data\keynest.db
 ```
 
-配置中心默认监听 `:8080`，SQLite 文件默认位于 `data/keynest.db`。可通过 `KEYNEST_ADDR` 和 `KEYNEST_DB` 修改。生产环境请通过 TLS 反向代理访问，并持久化、备份 SQLite 文件。
+优先级为「命令行参数 > 环境变量 > 默认值」，短名与长名等价：`-a/--addr`、`-d/--db`、`-p/--admin-password`、`-s/--auth-secret`、`-k/--encryption-key`、`-t/--trusted-proxies`、`-u/--public-url`。完整参数与分组说明用 `keynest -h` 查看。
 
-`KEYNEST_ENCRYPTION_KEY` 用于加密数据库中的配置值。该密钥必须妥善备份；丢失后，已保存配置无法解密。不要与数据库文件放在同一备份介质或提交到版本库。管理员密码、会话签名密钥和加密密钥都应使用独立的随机值。
+配置中心默认监听 `:8080`，可用 `-a` 或 `KEYNEST_ADDR` 修改。生产环境请通过 TLS 反向代理访问，并持久化、备份 SQLite 文件。
+
+**密钥与已有数据库**：自动生成只发生在数据库不存在时。数据库已存在时三个密钥都必须显式提供，启动前会用库内的校验记录比对：
+
+- 加密密钥不匹配 → 拒绝启动（继续启动会导致历史配置无法解密）；
+- 会话签名密钥不匹配 → 拒绝启动；确认要轮换时加 `--rotate-auth-secret`，所有登录会话会失效。
+
+从旧版本升级的数据库首次启动时会写入校验记录，之后即可校验。`KEYNEST_ENCRYPTION_KEY` 用于加密数据库中的配置值，必须妥善备份；丢失后已保存配置无法解密。不要与数据库文件放在同一备份介质或提交到版本库。管理员密码、会话签名密钥和加密密钥都应使用独立的随机值。
+
+**语言**：命令行输出跟随当前 shell 的 locale（`LC_ALL` > `LC_MESSAGES` > `LANG` > `LANGUAGE`），不提供应用级语言开关。默认英文；locale 为 `zh_*` 时输出中文，`C`/`POSIX` 视为未指定语言并回落英文。
 
 构建单二进制：
 
@@ -25,7 +42,7 @@ go run .\cmd\keynest
 go build -ldflags="-X main.version=0.4.0 -X github.com/shybily/keynest/web.Version=0.4.0" -o .\bin\keynest.exe .\cmd\keynest
 ```
 
-构建机需要 Go 和依赖下载能力；运行机器只需部署二进制、设置引导变量并提供持久化数据目录。
+构建机需要 Go 和依赖下载能力；运行机器只需部署二进制、提供 `-d` 指向的数据目录与三个密钥。
 
 详细安装、配置导入、服务凭证、传输加密及 Go SDK 使用流程见[使用说明](./docs/使用说明.md)。
 
@@ -116,14 +133,14 @@ docker build --build-arg VERSION=0.4.0 -t keynest:latest .
 
 ### Cloudflare CDN 刷新
 
-Cloudflare 缓存刷新默认关闭。需要时在部署环境中设置以下变量并重启 Keynest：
+Cloudflare 缓存刷新默认关闭。需要时在部署环境中设置以下变量并重启 Keynest（也可用同名参数 `--cloudflare-enabled`、`--cloudflare-api-token`、`--cloudflare-zone-id`、`-u/--public-url` 传入，参数优先）：
 
 - `KEYNEST_CLOUDFLARE_ENABLED=true`：启用发布后的 CDN 刷新；未设置或为 `false` 时关闭。
 - `KEYNEST_CLOUDFLARE_API_TOKEN`：Cloudflare API Token。
 - `KEYNEST_CLOUDFLARE_ZONE_ID`：目标 Zone ID。
 - `KEYNEST_PUBLIC_URL`：Keynest 的规范 HTTPS 公开地址，不带查询参数或片段。
 
-Token 至少需要目标 Zone 的 `Zone:Read` 和 `Cache Purge` 权限，用于校验 Zone 访问权及清理缓存。Token 只从环境变量读取，不保存到数据库或后台页面。
+Token 至少需要目标 Zone 的 `Zone:Read` 和 `Cache Purge` 权限，用于校验 Zone 访问权及清理缓存。Token 只从启动配置（环境变量或命令行参数）读取，不保存到数据库或后台页面。
 
 开关开启后，Keynest 会校验配置、Token 状态及 Zone 访问权。必要配置缺失或校验无效时，Keynest 仍正常启动和发布配置，但自动暂停 CDN 刷新；暂时无法连接 Cloudflare 时会显示为不可用并定期重试校验。Token 还必须具有 `Cache Purge` 权限；若 Cloudflare 在首次实际刷新时拒绝该权限，刷新会自动暂停，修正 Token 权限后重启 Keynest。管理后台侧栏展示 CDN 状态、待刷新任务数及最近错误。
 

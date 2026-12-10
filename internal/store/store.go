@@ -3,11 +3,14 @@ package store
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,10 +20,50 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// Verification records stored in the meta table. They prove that the secrets
+// used at startup are the ones the database was created with.
+const (
+	metaEncryptionCheckKey = "encryption_key_check"
+	metaAuthSecretCheckKey = "auth_secret_check"
+
+	encryptionCheckValue = "keynest/encryption-key-check/v1"
+	authSecretCheckValue = "keynest/auth-secret-check/v1"
+)
+
+// ErrEncryptionKeyMismatch means the encryption key cannot decrypt this
+// database. Starting with it would silently make stored configuration
+// unreadable, so startup is refused.
+var ErrEncryptionKeyMismatch = errors.New("store: encryption key does not match database")
+
+// ErrAuthSecretMismatch means the session signing secret differs from the one
+// recorded for this database. It is only returned when rotation was not
+// explicitly requested.
+var ErrAuthSecretMismatch = errors.New("store: auth secret does not match database")
+
 type Store struct {
 	db            *sql.DB
 	encryptionKey [32]byte
+
+	keyCheckInitialized bool
+	authSecretRotated   bool
 }
+
+// OpenOptions describes how to open a database and which secrets to verify.
+type OpenOptions struct {
+	Path             string
+	EncryptionSecret string
+	// AuthSecret is verified against the database when not empty.
+	AuthSecret string
+	// RotateAuthSecret accepts a new auth secret and rewrites its record.
+	RotateAuthSecret bool
+}
+
+// KeyCheckInitialized reports whether verification records were created during
+// this open, which happens for databases created before they existed.
+func (s *Store) KeyCheckInitialized() bool { return s.keyCheckInitialized }
+
+// AuthSecretRotated reports whether the auth secret record was rewritten.
+func (s *Store) AuthSecretRotated() bool { return s.authSecretRotated }
 
 type Summary struct {
 	Address config.Address `json:"address"`
@@ -91,10 +134,18 @@ type EnvironmentResource struct {
 	Services []Service `json:"services"`
 }
 
+// Open opens a database with an encryption secret and no auth secret check.
 func Open(path, encryptionSecret string) (*Store, error) {
-	if len(encryptionSecret) < 32 {
+	return OpenWithOptions(OpenOptions{Path: path, EncryptionSecret: encryptionSecret})
+}
+
+// OpenWithOptions opens a database and verifies the secrets against the
+// records written when the database was created.
+func OpenWithOptions(opts OpenOptions) (*Store, error) {
+	if len(opts.EncryptionSecret) < 32 {
 		return nil, fmt.Errorf("configuration encryption secret must be at least 32 bytes")
 	}
+	path := opts.Path
 	if path != ":memory:" {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			return nil, fmt.Errorf("create database directory: %w", err)
@@ -110,8 +161,12 @@ func Open(path, encryptionSecret string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("configure SQLite: %w", err)
 	}
-	s := &Store{db: db, encryptionKey: sha256.Sum256([]byte(encryptionSecret))}
+	s := &Store{db: db, encryptionKey: sha256.Sum256([]byte(opts.EncryptionSecret))}
 	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.verifySecrets(opts); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -208,14 +263,187 @@ CREATE TABLE IF NOT EXISTS services (
   PRIMARY KEY (project, environment, name),
   FOREIGN KEY (project, environment) REFERENCES environments(project, name) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("initialize SQLite schema: %w", err)
 	}
-	if _, err := s.db.Exec(`PRAGMA user_version=2`); err != nil {
+	if _, err := s.db.Exec(`PRAGMA user_version=3`); err != nil {
 		return fmt.Errorf("set SQLite schema version: %w", err)
 	}
 	return nil
+}
+
+// verifySecrets checks the provided secrets against the records stored in the
+// database and writes them on first use.
+func (s *Store) verifySecrets(opts OpenOptions) error {
+	if err := s.verifyEncryptionKey(); err != nil {
+		return err
+	}
+	return s.verifyAuthSecret(opts.AuthSecret, opts.RotateAuthSecret)
+}
+
+func (s *Store) verifyEncryptionKey() error {
+	stored, found, err := s.metaGet(metaEncryptionCheckKey)
+	if err != nil {
+		return err
+	}
+	if found {
+		plain, err := s.openSealed(stored)
+		if err != nil || plain != encryptionCheckValue {
+			return ErrEncryptionKeyMismatch
+		}
+		return nil
+	}
+	// Databases created before verification records existed: use their own
+	// ciphertext as the source of truth instead of trusting the given key.
+	if err := s.probeCiphertext(); err != nil {
+		return err
+	}
+	sealed, err := s.seal(encryptionCheckValue)
+	if err != nil {
+		return err
+	}
+	if err := s.metaSet(metaEncryptionCheckKey, sealed); err != nil {
+		return err
+	}
+	s.keyCheckInitialized = true
+	return nil
+}
+
+func (s *Store) verifyAuthSecret(secret string, rotate bool) error {
+	if secret == "" {
+		return nil
+	}
+	sum := authSecretChecksum(secret)
+	stored, found, err := s.metaGet(metaAuthSecretCheckKey)
+	if err != nil {
+		return err
+	}
+	if found {
+		if hmac.Equal([]byte(stored), []byte(sum)) {
+			return nil
+		}
+		if !rotate {
+			return ErrAuthSecretMismatch
+		}
+		s.authSecretRotated = true
+		return s.metaSet(metaAuthSecretCheckKey, sum)
+	}
+	if err := s.metaSet(metaAuthSecretCheckKey, sum); err != nil {
+		return err
+	}
+	s.keyCheckInitialized = true
+	return nil
+}
+
+// probeCiphertext decrypts one stored value to confirm the encryption key.
+// A database without encrypted values is accepted as is.
+func (s *Store) probeCiphertext() error {
+	queries := []string{
+		`SELECT draft_values FROM configs LIMIT 1`,
+		`SELECT values_cipher FROM config_history LIMIT 1`,
+		`SELECT private_key_cipher FROM access_keys LIMIT 1`,
+	}
+	for _, query := range queries {
+		var blob []byte
+		err := s.db.QueryRow(query).Scan(&blob)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if len(blob) == 0 {
+			continue
+		}
+		if !s.canDecrypt(blob) {
+			return ErrEncryptionKeyMismatch
+		}
+		return nil
+	}
+	return nil
+}
+
+func (s *Store) canDecrypt(blob []byte) bool {
+	decoded, err := base64.RawStdEncoding.DecodeString(string(blob))
+	if err != nil {
+		return false
+	}
+	block, err := aes.NewCipher(s.encryptionKey[:])
+	if err != nil {
+		return false
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil || len(decoded) < gcm.NonceSize() {
+		return false
+	}
+	_, err = gcm.Open(nil, decoded[:gcm.NonceSize()], decoded[gcm.NonceSize():], nil)
+	return err == nil
+}
+
+func (s *Store) seal(plain string) (string, error) {
+	block, err := aes.NewCipher(s.encryptionKey[:])
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, []byte(plain), nil)
+	return base64.RawStdEncoding.EncodeToString(sealed), nil
+}
+
+func (s *Store) openSealed(encoded string) (string, error) {
+	decoded, err := base64.RawStdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(s.encryptionKey[:])
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil || len(decoded) < gcm.NonceSize() {
+		return "", fmt.Errorf("verification record is truncated")
+	}
+	plain, err := gcm.Open(nil, decoded[:gcm.NonceSize()], decoded[gcm.NonceSize():], nil)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}
+
+func (s *Store) metaGet(key string) (string, bool, error) {
+	var value string
+	err := s.db.QueryRow(`SELECT value FROM meta WHERE key=?`, key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return value, true, nil
+}
+
+func (s *Store) metaSet(key, value string) error {
+	_, err := s.db.Exec(`INSERT INTO meta(key, value) VALUES(?, ?)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+	return err
+}
+
+func authSecretChecksum(secret string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(authSecretCheckValue))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func (s *Store) rejectLegacySchema() error {

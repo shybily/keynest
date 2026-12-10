@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"log/slog"
 	"os"
-	"strconv"
-	"strings"
 
+	"github.com/shybily/keynest/internal/bootstrap"
+	"github.com/shybily/keynest/internal/i18n"
 	"github.com/shybily/keynest/internal/server"
 	"github.com/shybily/keynest/internal/store"
 )
@@ -13,59 +15,66 @@ import (
 var version = "0.4.0"
 
 func main() {
-	dbPath := envOr("KEYNEST_DB", "data/keynest.db")
-	adminPassword := os.Getenv("KEYNEST_ADMIN_PASSWORD")
-	authSecret := os.Getenv("KEYNEST_AUTH_SECRET")
-	encryptionSecret := os.Getenv("KEYNEST_ENCRYPTION_KEY")
-	if adminPassword == "" || authSecret == "" || encryptionSecret == "" {
-		slog.Error("required environment variables are not set",
-			"event", "startup_failed",
-			"missing", "KEYNEST_ADMIN_PASSWORD, KEYNEST_AUTH_SECRET and KEYNEST_ENCRYPTION_KEY")
+	cfg, err := bootstrap.Parse(os.Args[1:], os.Getenv)
+	if err != nil {
+		if errors.Is(err, bootstrap.ErrHelp) {
+			fmt.Print(bootstrap.Help(cfg.Lang, version))
+			return
+		}
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if len(authSecret) < 32 {
-		slog.Error("auth secret is too short", "event", "startup_failed")
-		os.Exit(1)
+	lang := cfg.Lang
+
+	if len(cfg.Generated) > 0 {
+		fmt.Fprint(os.Stderr, bootstrap.Banner(cfg))
+	}
+	if cfg.WeakPassword {
+		slog.Warn(lang.T(i18n.WarnWeakPassword), "event", "weak_admin_password")
 	}
 
-	repository, err := store.Open(dbPath, encryptionSecret)
+	repository, err := store.OpenWithOptions(store.OpenOptions{
+		Path:             cfg.DBPath,
+		EncryptionSecret: cfg.EncryptionKey,
+		AuthSecret:       cfg.AuthSecret,
+		RotateAuthSecret: cfg.RotateAuthSecret,
+	})
 	if err != nil {
-		slog.Error("failed to open database", "event", "startup_failed", "error", err)
+		switch {
+		case errors.Is(err, store.ErrEncryptionKeyMismatch):
+			fmt.Fprintln(os.Stderr, lang.T(i18n.ErrEncryptionKeyMismatch, cfg.DBPath))
+		case errors.Is(err, store.ErrAuthSecretMismatch):
+			fmt.Fprintln(os.Stderr, lang.T(i18n.ErrAuthSecretMismatch, cfg.SourceLabel("auth-secret")))
+		default:
+			fmt.Fprintln(os.Stderr, lang.T(i18n.ErrDBOpen, err))
+		}
 		os.Exit(1)
 	}
 	defer repository.Close()
 
-	address := envOr("KEYNEST_ADDR", ":8080")
-	trustedProxies := strings.Split(os.Getenv("KEYNEST_TRUSTED_PROXIES"), ",")
-	cloudflare := server.CloudflareConfig{
-		APIToken:  os.Getenv("KEYNEST_CLOUDFLARE_API_TOKEN"),
-		ZoneID:    os.Getenv("KEYNEST_CLOUDFLARE_ZONE_ID"),
-		PublicURL: os.Getenv("KEYNEST_PUBLIC_URL"),
+	if repository.KeyCheckInitialized() {
+		slog.Info(lang.T(i18n.InfoKeyCheckInitialized), "event", "key_check_initialized", "database", cfg.DBPath)
 	}
-	if enabled := strings.TrimSpace(os.Getenv("KEYNEST_CLOUDFLARE_ENABLED")); enabled != "" {
-		parsed, parseErr := strconv.ParseBool(enabled)
-		if parseErr != nil {
-			cloudflare.Enabled = true
-			cloudflare.ValidationError = "KEYNEST_CLOUDFLARE_ENABLED 必须为 true 或 false"
-		} else {
-			cloudflare.Enabled = parsed
-		}
+	if repository.AuthSecretRotated() {
+		slog.Warn(lang.T(i18n.WarnAuthSecretRotated), "event", "auth_secret_rotated")
 	}
-	slog.Info("Keynest starting", "event", "startup", "version", version, "address", address, "database", dbPath)
-	app, err := server.NewWithCloudflare(repository, adminPassword, authSecret, slog.Default(), trustedProxies, cloudflare)
-	if err != nil {
-		slog.Error("failed to initialize server", "event", "startup_failed", "error", err)
-		os.Exit(1)
-	}
-	if err := app.Listen(address); err != nil {
-		slog.Error("server stopped", "event", "server_failed", "address", address, "error", err)
-		os.Exit(1)
-	}
-}
 
-func envOr(key, fallback string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
+	cloudflare := server.CloudflareConfig{
+		Enabled:         cfg.CloudflareEnabled,
+		APIToken:        cfg.CloudflareAPIToken,
+		ZoneID:          cfg.CloudflareZoneID,
+		PublicURL:       cfg.PublicURL,
+		ValidationError: cfg.CloudflareValidationError,
 	}
-	return fallback
+	slog.Info("Keynest starting", "event", "startup", "version", version,
+		"address", cfg.Addr, "database", cfg.DBPath)
+	app, err := server.NewWithCloudflare(repository, cfg.AdminPassword, cfg.AuthSecret, slog.Default(), cfg.TrustedProxies, cloudflare)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, lang.T(i18n.ErrServerInit, err))
+		os.Exit(1)
+	}
+	if err := app.Listen(cfg.Addr); err != nil {
+		fmt.Fprintln(os.Stderr, lang.T(i18n.ErrListen, cfg.Addr, err))
+		os.Exit(1)
+	}
 }
