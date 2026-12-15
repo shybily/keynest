@@ -518,10 +518,17 @@
             <use href="#i-close" />
           </svg></button>
       </div>
+      <div class="parent-picker" id="field-parent-picker" hidden>
+        <span class="parent-label">添加到</span>
+        <select class="input mono" id="field-parent" aria-label="父节点"></select>
+        <span class="parent-hint" id="field-parent-hint"></span>
+      </div>
+      <p class="leaf-notice" id="field-leaf-notice" hidden></p>
       <div class="form-grid">
-        <label>字段路径
-          <input class="input mono" name="path" placeholder="database.timeout" required pattern="[a-zA-Z0-9._-]+">
-          <span class="hint">用点分层，例如 database.timeout。路径在服务内唯一。</span>
+        <label id="field-path-label">字段路径
+          <span class="path-composed" id="field-path-composed" hidden></span>
+          <input class="input mono" name="path" placeholder="timeout" required pattern="[a-zA-Z0-9._-]+">
+          <span class="hint" id="field-path-hint">用点分层，例如 database.timeout。路径在服务内唯一。</span>
         </label>
         <label>显示名称
           <input class="input" name="label" placeholder="数据库超时" required>

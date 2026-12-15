@@ -579,6 +579,18 @@
     return "";
   }
 
+  // 后端 render.go:224-238 的规则：一个字段的 YAML 路径不能同时是另一个字段的父节点，
+  // 否则 YAML 无法表达（标量键不能同时是映射）。返回所有「作为父节点」的字段 path。
+  function yamlCollisionPaths(schema) {
+    const result = new Set();
+    const list = schema.filter((f) => f && f.path).map((f) => ({ path: f.path, y: f.yaml || f.path }));
+    for (const item of list) {
+      const prefix = item.y + ".";
+      if (list.some((other) => other !== item && other.y.startsWith(prefix))) result.add(item.path);
+    }
+    return result;
+  }
+
   function collectSchemaIssues() {
     const issues = new Map();
     if (!state.editor) return issues;
@@ -597,6 +609,9 @@
       }
       if (yamls.has(yamlPath)) issues.set(field.path, "YAML 路径与其他字段重复。");
       yamls.set(yamlPath, true);
+    }
+    for (const path of yamlCollisionPaths(state.editor.schema)) {
+      if (!issues.has(path)) issues.set(path, "此字段的 YAML 路径同时是其他字段的父节点，不能既有值又有子字段。");
     }
     return issues;
   }
@@ -838,7 +853,10 @@
       '<button class="fold" type="button" data-fold="' + esc(row.yamlPath) + '" aria-expanded="' + open +
       '" aria-label="' + (open ? "折叠 " : "展开 ") + esc(row.name) + '"><svg><use href="#i-fold"/></svg></button></span>' +
       '<span class="k">' + guides(row.depth) + '<span class="t">' + esc(row.name) + '</span><span class="colon">:</span></span>' +
-      '<span class="v"><span class="cnt">' + row.kids + " 项</span></span>" +
+      '<span class="v"><span class="cnt">' + row.kids + " 项</span>" +
+      '<button class="add-child" type="button" data-add-child="' + esc(row.yamlPath) +
+      '" aria-label="在此分组下添加字段" title="在此分组下添加字段">' +
+      '<svg class="icon sm"><use href="#i-plus"/></svg></button></span>' +
       '<span class="flag"></span></div>';
   }
 
@@ -1017,8 +1035,60 @@
     if (flag && !isSensitive(field)) flag.innerHTML = docFlag(field);
   }
 
+  // 分支行的右键菜单（动态浮层，点击或滚动后关闭）。
+  function closeContextMenu() {
+    const menu = $("#ctx-menu");
+    if (menu) menu.remove();
+  }
+
+  function showContextMenu(event, branchPath) {
+    closeContextMenu();
+    const menu = document.createElement("div");
+    menu.id = "ctx-menu";
+    menu.className = "ctx-menu";
+    menu.setAttribute("role", "menu");
+    menu.innerHTML =
+      '<button type="button" role="menuitem" data-ctx="add-child">' +
+      '<svg class="icon sm"><use href="#i-plus"/></svg>在此分组下添加字段</button>' +
+      '<button type="button" role="menuitem" data-ctx="fold">' +
+      '<svg class="icon sm"><use href="#i-fold"/></svg>折叠 / 展开此分组</button>';
+    menu.addEventListener("click", (clickEvent) => {
+      const item = clickEvent.target.closest("[data-ctx]");
+      if (!item) return;
+      const action = item.dataset.ctx;
+      closeContextMenu();
+      if (action === "add-child") openFieldDialog("add", undefined, branchPath);
+      if (action === "fold") {
+        if (state.folded.has(branchPath)) state.folded.delete(branchPath);
+        else state.folded.add(branchPath);
+        renderDocEditor();
+      }
+    });
+    document.body.appendChild(menu);
+    const pad = 6;
+    const rect = menu.getBoundingClientRect();
+    const x = Math.min(event.clientX, window.innerWidth - rect.width - pad);
+    const y = Math.min(event.clientY, window.innerHeight - rect.height - pad);
+    menu.style.left = Math.max(pad, x) + "px";
+    menu.style.top = Math.max(pad, y) + "px";
+    const first = menu.querySelector("button");
+    if (first) first.focus();
+  }
+
+  function handleDocContextMenu(event) {
+    if (!state.editor || state.fmt !== "yaml") return;
+    const branch = event.target.closest(".ln.parent[data-branch]");
+    if (!branch) {
+      closeContextMenu();
+      return;
+    }
+    event.preventDefault();
+    showContextMenu(event, branch.dataset.branch);
+  }
+
   function handleDocClick(event) {
     if (!state.editor) return;
+    closeContextMenu();
     const action = event.target.closest("[data-doc-action]");
     if (action) {
       if (action.dataset.docAction === "add-field") openFieldDialog("add");
@@ -1031,6 +1101,11 @@
       if (state.folded.has(path)) state.folded.delete(path);
       else state.folded.add(path);
       renderDocEditor();
+      return;
+    }
+    const addChild = event.target.closest("[data-add-child]");
+    if (addChild) {
+      openFieldDialog("add", undefined, addChild.dataset.addChild);
       return;
     }
     const jump = event.target.closest("[data-jump]");
@@ -2395,15 +2470,100 @@
     }
   }
 
-  function openFieldDialog(mode, index) {
+  // 父节点候选：顶层 + 配置树里的每个节点。叶子字段也可作父（会先提升为分组）。
+  function fieldParentOptions() {
+    const options = [{ yaml: "", label: "（顶层）" }];
+    if (state.editor) {
+      for (const row of buildDocRows()) options.push({ yaml: row.yamlPath, label: row.yamlPath });
+    }
+    return options;
+  }
+
+  // 新增字段时，按当前选中的父节点刷新前缀提示与「叶子提升」说明。
+  function syncFieldParent() {
+    if (!state.fieldEdit || state.fieldEdit.mode !== "add") return;
+    const parent = $("#field-parent").value;
+    const leafField = state.editor.schema.find((f) => yamlPathOf(f) === parent);
+    const prefix = parent ? parent + "." : "";
+    const composed = $("#field-path-composed");
+    composed.hidden = false;
+    composed.textContent = "将创建为：" + prefix + "＜末段＞";
+    const notice = $("#field-leaf-notice");
+    const hint = $("#field-parent-hint");
+    if (leafField) {
+      notice.hidden = false;
+      notice.textContent = "“" + parent + "”目前是一个字段。在它下面新增后，原值会移到 " +
+        parent + ".value，该节点将变成分组。";
+      hint.textContent = "在字段下新增";
+    } else {
+      notice.hidden = true;
+      hint.textContent = parent ? "在分组下新增" : "在顶层新增";
+    }
+  }
+
+  // 把叶子字段提升为分组：原字段改挂到 .value，并迁移值/密钥状态。
+  function upgradeLeafToGroup(field) {
+    const idx = state.editor.schema.indexOf(field);
+    if (idx < 0) return;
+    const oldPath = field.path;
+    const newPath = oldPath + ".value";
+    const upgraded = Object.assign({}, field, {
+      path: newPath,
+      label: (field.label || oldPath) + "（原值）",
+      yaml: yamlPathOf(field) + ".value"
+    });
+    state.editor.schema[idx] = upgraded;
+    const ed = state.editor;
+    if (Object.prototype.hasOwnProperty.call(ed.values, oldPath)) {
+      ed.values[newPath] = ed.values[oldPath];
+      delete ed.values[oldPath];
+    }
+    if (Object.prototype.hasOwnProperty.call(ed.savedValues, oldPath)) {
+      ed.savedValues[newPath] = ed.savedValues[oldPath];
+      delete ed.savedValues[oldPath];
+    }
+    if (ed.baselineSecrets.has(oldPath)) {
+      ed.baselineSecrets.delete(oldPath);
+      ed.baselineSecrets.add(newPath);
+    }
+    if (ed.secretMode.has(oldPath)) {
+      ed.secretMode.set(newPath, ed.secretMode.get(oldPath));
+      ed.secretMode.delete(oldPath);
+    }
+    if (ed.secretInput.has(oldPath)) {
+      ed.secretInput.set(newPath, ed.secretInput.get(oldPath));
+      ed.secretInput.delete(oldPath);
+    }
+  }
+
+  function openFieldDialog(mode, index, parentYaml) {
     const form = $("#form-field");
     form.reset();
     $("#field-form-error").textContent = "";
+    const isAdd = mode === "add";
     state.fieldEdit = { mode, index: index === undefined ? -1 : index };
-    const field = mode === "edit" && state.editor ? state.editor.schema[index] : null;
-    $("#field-dialog-title").textContent = mode === "edit" ? "编辑字段" : "添加字段";
-    $("#field-submit").textContent = mode === "edit" ? "保存字段" : "添加字段";
-    if (field) {
+    const field = !isAdd && state.editor ? state.editor.schema[index] : null;
+    $("#field-dialog-title").textContent = isAdd ? "添加字段" : "编辑字段";
+    $("#field-submit").textContent = isAdd ? "添加字段" : "保存字段";
+
+    const picker = $("#field-parent-picker");
+    picker.hidden = !isAdd;
+    $("#field-leaf-notice").hidden = true;
+    $("#field-path-composed").hidden = isAdd ? false : true;
+    $("#field-path-label").firstChild.textContent = isAdd ? "字段路径（末段）" : "字段路径";
+    $("#field-path-hint").textContent = isAdd
+      ? "只填末段，例如 timeout；父路径由上面的「添加到」决定。"
+      : "用点分层，例如 database.timeout。路径在服务内唯一。";
+
+    if (isAdd) {
+      const parentSel = $("#field-parent");
+      parentSel.innerHTML = fieldParentOptions().map((option) =>
+        '<option value="' + esc(option.yaml) + '">' + esc(option.label) + "</option>").join("");
+      const wanted = typeof parentYaml === "string" ? parentYaml : "";
+      const exists = fieldParentOptions().some((option) => option.yaml === wanted);
+      parentSel.value = exists ? wanted : "";
+      syncFieldParent();
+    } else if (field) {
       form.elements.path.value = field.path || "";
       form.elements.label.value = field.label || "";
       form.elements.type.value = field.type || "string";
@@ -2461,14 +2621,25 @@
     if (!state.editor || !state.fieldEdit) return;
     const form = event.currentTarget;
     const type = form.elements.type.value;
-    const path = form.elements.path.value.trim();
+    const isAdd = state.fieldEdit.mode === "add";
+    let path = form.elements.path.value.trim();
     const label = form.elements.label.value.trim();
     const environment = form.elements.env.value.trim();
-    const yaml = form.elements.yaml.value.trim();
+    let yaml = form.elements.yaml.value.trim();
     const description = form.elements.desc.value.trim();
     const options = form.elements.options.value.split(",").map((item) => item.trim()).filter(Boolean);
     const required = form.elements.required.checked;
     const sensitive = form.elements.sensitive.checked || type === "secret";
+
+    // 新增：把末段路径拼到所选父节点下；若父节点原来是一个字段，记下待提升操作。
+    let pendingUpgrade = null;
+    if (isAdd) {
+      const parent = $("#field-parent").value;
+      const leaf = path;
+      pendingUpgrade = state.editor.schema.find((f) => yamlPathOf(f) === parent) || null;
+      path = parent ? parent + "." + leaf : leaf;
+      if (yaml) yaml = parent ? parent + "." + yaml : yaml;
+    }
     const segments = path.split(".");
     const error = $("#field-form-error");
     error.textContent = "";
@@ -2532,6 +2703,22 @@
       form.elements.yaml.focus();
       return;
     }
+    // 用「提交后」的 schema 结构预检父子路径冲突，避免保存时才被后端拦下。
+    const projected = state.editor.schema.map((field) => {
+      if (isAdd && pendingUpgrade && field === pendingUpgrade) {
+        return Object.assign({}, field, {
+          path: field.path + ".value", yaml: yamlPathOf(field) + ".value"
+        });
+      }
+      return field;
+    });
+    if (isAdd) projected.push({ path, yaml });
+    else if (state.fieldEdit.index >= 0) projected[state.fieldEdit.index] = { path, yaml };
+    if (yamlCollisionPaths(projected).size > 0) {
+      error.textContent = "路径层级冲突：有字段的 YAML 路径同时是另一个字段的父节点。";
+      form.elements.path.focus();
+      return;
+    }
     const next = {
       path,
       label,
@@ -2551,51 +2738,71 @@
       form.elements.path.focus();
       return;
     }
-    if (!previous) {
-      state.editor.schema.push(next);
-      if (defaultValue !== null) {
-        state.editor.values[path] = displayValue(next, defaultValue);
-      } else {
-        state.editor.values[path] = "";
-      }
-      state.editor.savedValues[path] = state.editor.savedValues[path] ?? "";
-      if (isSensitive(next)) {
-        state.editor.secretMode.set(path, "replace");
-        state.editor.secretInput.set(path, "");
-      }
-    } else {
-      const oldPath = previous.path;
-      if (oldPath !== path) {
-        state.editor.values[path] = state.editor.values[oldPath];
-        state.editor.savedValues[path] = state.editor.savedValues[oldPath];
-        delete state.editor.values[oldPath];
-        delete state.editor.savedValues[oldPath];
-      }
-      if (isSensitive(previous) && isSensitive(next)) {
-        state.editor.secretMode.set(path, state.editor.secretMode.get(oldPath) || "keep");
-        state.editor.secretInput.set(path, state.editor.secretInput.get(oldPath) || "");
-        if (oldPath !== path) {
-          state.editor.secretMode.delete(oldPath);
-          state.editor.secretInput.delete(oldPath);
+    const commit = () => {
+      if (!previous) {
+        if (pendingUpgrade) upgradeLeafToGroup(pendingUpgrade);
+        state.editor.schema.push(next);
+        if (defaultValue !== null) {
+          state.editor.values[path] = displayValue(next, defaultValue);
+        } else {
+          state.editor.values[path] = "";
         }
-      } else if (!isSensitive(previous) && isSensitive(next)) {
-        const current = state.editor.values[path] ?? "";
-        state.editor.secretMode.set(path, "replace");
-        state.editor.secretInput.set(path, current);
-        state.editor.values[path] = "";
-      } else if (isSensitive(previous) && !isSensitive(next)) {
-        state.editor.secretMode.delete(path);
-        state.editor.secretInput.delete(path);
-        state.editor.baselineSecrets.delete(path);
-        state.editor.values[path] = "";
-        state.editor.savedValues[path] = "";
+        state.editor.savedValues[path] = state.editor.savedValues[path] ?? "";
+        if (isSensitive(next)) {
+          state.editor.secretMode.set(path, "replace");
+          state.editor.secretInput.set(path, "");
+        }
+      } else {
+        const oldPath = previous.path;
+        if (oldPath !== path) {
+          state.editor.values[path] = state.editor.values[oldPath];
+          state.editor.savedValues[path] = state.editor.savedValues[oldPath];
+          delete state.editor.values[oldPath];
+          delete state.editor.savedValues[oldPath];
+        }
+        if (isSensitive(previous) && isSensitive(next)) {
+          state.editor.secretMode.set(path, state.editor.secretMode.get(oldPath) || "keep");
+          state.editor.secretInput.set(path, state.editor.secretInput.get(oldPath) || "");
+          if (oldPath !== path) {
+            state.editor.secretMode.delete(oldPath);
+            state.editor.secretInput.delete(oldPath);
+          }
+        } else if (!isSensitive(previous) && isSensitive(next)) {
+          const current = state.editor.values[path] ?? "";
+          state.editor.secretMode.set(path, "replace");
+          state.editor.secretInput.set(path, current);
+          state.editor.values[path] = "";
+        } else if (isSensitive(previous) && !isSensitive(next)) {
+          state.editor.secretMode.delete(path);
+          state.editor.secretInput.delete(path);
+          state.editor.baselineSecrets.delete(path);
+          state.editor.values[path] = "";
+          state.editor.savedValues[path] = "";
+        }
+        state.editor.schema[state.fieldEdit.index] = next;
       }
-      state.editor.schema[state.fieldEdit.index] = next;
+      closeDialog(dialogById("dlg-field"));
+      renderServiceView();
+      renderTree();
+      toast(state.fieldEdit.mode === "edit" ? "字段已更新" : "字段已添加");
+      jumpToField(path);
+    };
+    if (pendingUpgrade) {
+      const oldPath = pendingUpgrade.path;
+      closeDialog(dialogById("dlg-field"));
+      askConfirm({
+        title: "把字段变为分组",
+        text: "在 “" + yamlPathOf(pendingUpgrade) + "” 下新增字段后，它会变成分组节点。",
+        extra: '<ul class="summary">' +
+          '<li><span>原字段</span><strong>' + esc(oldPath) + "</strong></li>" +
+          '<li><span>原值移到</span><strong>' + esc(oldPath) + ".value</strong></li>" +
+          '<li><span>新增字段</span><strong>' + esc(path) + "</strong></li></ul>",
+        confirmLabel: "转换并新增",
+        onConfirm: commit
+      });
+      return;
     }
-    closeDialog(dialogById("dlg-field"));
-    renderServiceView();
-    renderTree();
-    toast(state.fieldEdit.mode === "edit" ? "字段已更新" : "字段已添加");
+    commit();
   }
 
   function deleteField(index) {
@@ -3233,6 +3440,12 @@
     $("#history-panel").addEventListener("click", handleHistoryClick);
     $("#confirm-version-restore").addEventListener("click", confirmVersionRestore);
     $("#panel-doc").addEventListener("click", handleDocClick);
+    $("#panel-doc").addEventListener("contextmenu", handleDocContextMenu);
+    $("#ed").addEventListener("scroll", closeContextMenu, { passive: true });
+    document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeContextMenu(); });
+    document.addEventListener("click", (event) => {
+      if (!event.target.closest("#ctx-menu")) closeContextMenu();
+    });
     $("#panel-doc").addEventListener("input", handleDocInput);
     $("#panel-doc").addEventListener("change", handleDocInput);
     $("#panel-doc").addEventListener("focusin", handleDocFocus);
@@ -3310,6 +3523,7 @@
     $("#form-service").addEventListener("submit", submitService);
     $("#form-field").addEventListener("submit", submitField);
     $("#form-import").addEventListener("submit", submitImport);
+    $("#field-parent").addEventListener("change", syncFieldParent);
     $("#form-field").elements.type.addEventListener("change", syncFieldTypeUI);
     $("#import-file").addEventListener("change", (event) => readImportFile(event.target.files[0]));
     $("#confirm-ok").addEventListener("click", runConfirm);

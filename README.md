@@ -117,7 +117,7 @@ docker compose logs --tail=100 keynest
 若部署环境使用私有镜像仓库，通过 `KEYNEST_IMAGE` 指定镜像名，不要把仓库地址写进本仓库文件：
 
 ```powershell
-$env:KEYNEST_IMAGE = "<your-registry>/keynest:latest"
+$env:KEYNEST_IMAGE = "shybily/keynest:latest"
 docker compose pull keynest
 docker compose up -d keynest
 ```
@@ -127,6 +127,21 @@ docker compose up -d keynest
 ```powershell
 docker build --build-arg VERSION=0.5.0 -t keynest:latest .
 ```
+
+### 自动构建与发布（GitHub Actions）
+
+`.github/workflows/docker-publish.yml` **仅在推送 `v*` 标签时执行**（如 `v0.5.1`，建议从 `main` 分支打标签），构建镜像并推送到 Docker Hub 的 `shybily/keynest`（对应网页地址 `https://hub.docker.com/r/shybily/keynest`），每个版本推送完整版本号（如 `0.5.1`）与 `latest` 两个标签。分支 push、Pull Request 和手动触发均不会执行。
+
+发布流程：在 `main` 分支代码就绪后打标签并推送，例如 `git tag v0.5.1 && git push origin v0.5.1`。标签名即版本号（去掉 `v` 前缀），会同时写入二进制版本和前端静态资源版本号。
+
+首次使用前在仓库 **Settings → Secrets and variables → Actions → Secrets** 添加：
+
+| Secret | 说明 |
+| --- | --- |
+| `REGISTRY_USERNAME` | Docker Hub 用户名 |
+| `REGISTRY_PASSWORD` | Docker Hub 密码或 Access Token（推荐在 Docker Hub → Account Settings → Security 生成令牌，不要用账号密码） |
+
+如需更换目标仓库，在同一页面的 **Variables** 中配置 `REGISTRY`（默认 `docker.io`，即 Docker Hub 的 Registry API 地址；注意 `hub.docker.com` 只是网页地址，不能用于登录/推送）与 `IMAGE_NAME`（默认 `shybily/keynest`），无需修改 workflow。镜像 `VERSION` 构建参数取标签版本号（如 `v0.5.1` → `0.5.1`）。部署时用 `KEYNEST_IMAGE` 指向实际推送的地址即可。
 
 管理页面仅映射到宿主机 `127.0.0.1:8080`，本机访问 `http://127.0.0.1:8080/`；若该端口已占用，可修改端口映射左侧的宿主机端口。远程管理请使用 SSH 本地端口转发。其他加入同一个 Compose 网络的服务可通过 `http://keynest:8080` 访问 Keynest。不要直接将管理端口公开到公网；对外提供服务时应配置 TLS 反向代理。备份 Compose 卷中的 SQLite 数据库，并单独安全备份 `.env` 中的 `KEYNEST_ENCRYPTION_KEY`。Keynest 不会自动重启其他服务。
 

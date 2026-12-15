@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -168,6 +169,57 @@ func TestRenderLinesRejectsCollidingPath(t *testing.T) {
 	}
 	if _, err := RenderLines("yaml", schema, nil); err == nil {
 		t.Fatal("RenderLines() unexpectedly succeeded")
+	}
+}
+
+// 模拟前端「叶子字段提升为分组」后的结构：原字段挂到 .value，新字段作为兄弟。
+// 这是新增子字段的核心用例，确保提升后 YAML 仍可渲染且无父子路径冲突。
+func TestRenderLinesAfterLeafUpgradedToGroup(t *testing.T) {
+	schema := []Field{
+		{Path: "database.pool.value", Label: "端口（原值）", Type: "integer"},
+		{Path: "database.pool.size", Label: "池大小", Type: "integer"},
+	}
+	values := map[string]any{
+		"database": map[string]any{
+			"pool": map[string]any{
+				"value": float64(6379),
+				"size":  float64(10),
+			},
+		},
+	}
+	if err := ValidateDraft(Draft{Schema: schema, Values: values}); err != nil {
+		t.Fatalf("ValidateDraft() rejected leaf-upgraded structure: %v", err)
+	}
+	lines, err := RenderLines("yaml", schema, values)
+	if err != nil {
+		t.Fatalf("RenderLines() failed after leaf upgrade: %v", err)
+	}
+	flat := map[string]string{}
+	for _, line := range lines {
+		if line.Kind == "field" {
+			flat[line.Path] = valueAfterColon(line.Text)
+		}
+	}
+	if flat["database.pool.value"] != "6379" || flat["database.pool.size"] != "10" {
+		t.Fatalf("unexpected rendered lines after leaf upgrade: %+v", lines)
+	}
+	encoded, err := RenderYAML(schema, values)
+	if err != nil {
+		t.Fatalf("RenderYAML() failed after leaf upgrade: %v", err)
+	}
+	var decoded map[string]any
+	if err := yaml.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatalf("RenderYAML output is not valid YAML: %v", err)
+	}
+	pool, ok := decoded["database"].(map[string]any)["pool"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected database.pool to be a mapping, got %T", decoded["database"])
+	}
+	if got := fmt.Sprint(pool["value"]); got != "6379" {
+		t.Fatalf("unexpected value after leaf upgrade: %q", got)
+	}
+	if got := fmt.Sprint(pool["size"]); got != "10" {
+		t.Fatalf("unexpected size after leaf upgrade: %q", got)
 	}
 }
 
